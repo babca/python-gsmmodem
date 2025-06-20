@@ -51,8 +51,9 @@ class SerialComms(object):
 
     def connect(self):
         """ Connects to the device and starts the read thread """
-        self.serial = serial.Serial(dsrdtr=True, rtscts=True, port=self.port, baudrate=self.baudrate,
-                                    timeout=self.timeout,*self.com_args,**self.com_kwargs)
+        logging.info('Connecting to serial port %s at %d baud', self.port, self.baudrate)
+        self.serial = serial.Serial(dsrdtr=False, rtscts=True, port=self.port, baudrate=self.baudrate, timeout=15,*self.com_args,**self.com_kwargs)
+        logging.info(self.serial.get_settings())
         # Start read thread
         self.alive = True
         self.rxThread = threading.Thread(target=self._readLoop)
@@ -60,8 +61,10 @@ class SerialComms(object):
         self.rxThread.start()
 
         if self.notificationPort:
-            self.notificationSerial = serial.Serial(dsrdtr=True, rtscts=True, port=self.notificationPort, baudrate=self.notificationBaudrate,
-                                    timeout=self.timeout,*self.com_args,**self.com_kwargs)
+            logging.info('Connecting to serial port %s at %d baud', self.notificationPort, self.notificationBaudrate)
+            self.notificationSerial = serial.Serial(dsrdtr=True, rtscts=True, port=self.notificationPort, baudrate=self.notificationBaudrate, timeout=15, *self.com_args,**self.com_kwargs)
+            logging.info(self.notificationSerial.get_settings())
+            
             self.notificationThread = threading.Thread(target=self._readLoop, args=(True,))
             self.notificationThread.daemon = True
             self.notificationThread.start()
