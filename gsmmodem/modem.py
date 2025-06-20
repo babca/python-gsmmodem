@@ -119,6 +119,15 @@ class StatusReport(Sms):
         self.timeFinalized = timeFinalized
         self.deliveryStatus = deliveryStatus
 
+class Rssi(object):
+    """ Received Signal Strength Indicator (RSSI) value
+
+    This class is used to represent the RSSI value returned by the modem.
+    """
+
+    def __init__(self, rssi, time=None):
+        self.rssi = rssi # RSSI value
+        self.time = time or datetime.now(SimpleOffsetTzInfo(0)) # Time when the RSSI was read
 
 class GsmModem(SerialComms):
     """ Main class for interacting with an attached GSM modem """
@@ -142,16 +151,20 @@ class GsmModem(SerialComms):
     # Used for parsing SMS message reads (PDU mode)
     CMGR_REGEX_PDU = None
     # Used for parsing USSD event notifications
-    CUSD_REGEX = re.compile('\+CUSD:\s*(\d),\s*"(.*?)",\s*(\d+)', re.DOTALL)
+    CUSD_REGEX = re.compile(r'\+CUSD:\s*(\d)(?:,\s*"(.*?)")?(?:,\s*(\d+))?', re.DOTALL)
     # Used for parsing SMS status reports
     CDSI_REGEX = re.compile('\+CDSI:\s*"([^"]+)",(\d+)$')
     CDS_REGEX  = re.compile('\+CDS:\s*([0-9]+)"$')
+    # Used for parsing Rrsi (Received Signal Strength Indicator) values
+    RSSI_REGEX = re.compile(r'\^RSSI:\s*(-?\d+)')
+    
 
-    def __init__(self, port, baudrate=115200, incomingCallCallbackFunc=None, smsReceivedCallbackFunc=None, smsStatusReportCallback=None, requestDelivery=True, AT_CNMI="", *a, **kw):
-        super(GsmModem, self).__init__(port, baudrate, notifyCallbackFunc=self._handleModemNotification, *a, **kw)
+    def __init__(self, port, baudrate=115200, incomingCallCallbackFunc=None, smsReceivedCallbackFunc=None, smsStatusReportCallback=None, signalStrengthCallbackFunc=None, requestDelivery=True, AT_CNMI="", notificationPort=None, notificationBaudrate=115200, *a, **kw):
+        super(GsmModem, self).__init__(port, baudrate, notifyCallbackFunc=self._handleModemNotification, notificationPort=notificationPort, notificationBaudrate=notificationBaudrate, *a, **kw)
         self.incomingCallCallback = incomingCallCallbackFunc or self._placeholderCallback
         self.smsReceivedCallback = smsReceivedCallbackFunc or self._placeholderCallback
         self.smsStatusReportCallback = smsStatusReportCallback or self._placeholderCallback
+        self.signalStrengthCallback = signalStrengthCallbackFunc or self._placeholderCallback
         self.requestDelivery = requestDelivery
         self.AT_CNMI = AT_CNMI or "2,1,0,2"
         # Flag indicating whether caller ID for incoming call notification has been set up
@@ -186,7 +199,7 @@ class GsmModem(SerialComms):
         #Pool of detected DTMF
         self.dtmfpool = []
 
-    def connect(self, pin=None, waitingForModemToStartInSeconds=0):
+    def connect(self, pin=None, waitingForModemToStartInSeconds=10):
         """ Opens the port and initializes the modem and SIM card
 
         :param pin: The SIM card PIN code, if any
@@ -205,6 +218,8 @@ class GsmModem(SerialComms):
                     break
                 except TimeoutException:
                     waitingForModemToStartInSeconds -= 0.5
+                    if waitingForModemToStartInSeconds <= 0:
+                        raise TimeoutException('Modem did not respond to AT command after waiting for {0} seconds'.format(waitingForModemToStartInSeconds))
 
         # Send some initialization commands to the modem
         try:
@@ -227,7 +242,6 @@ class GsmModem(SerialComms):
                 self.write('AT+CFUN=1')
         except CommandError:
             pass # just ignore if the +CFUN command isn't supported
-
         self.write('AT+CMEE=1') # enable detailed error messages (even if it has already been set - ATZ may reset this)
         if not pinCheckComplete:
             self._unlockSim(pin)
@@ -1219,6 +1233,9 @@ class GsmModem(SerialComms):
                 # New incoming DTMF
                 self._handleIncomingDTMF(line)
                 return
+            elif line.startswith('^RSSI'):
+                self._handleSignalStrengthChange(line)
+                return
             else:
                 # Check for call status updates
                 for updateRegex, handlerFunc in self._callStatusUpdates:
@@ -1358,8 +1375,8 @@ class GsmModem(SerialComms):
                 sms = self.readStoredSms(msgIndex, msgMemory)
                 try:
                     self.smsReceivedCallback(sms)
-                except Exception:
-                    self.log.error('error in smsReceivedCallback', exc_info=True)
+                except:
+                    self.log.exception('error in smsReceivedCallback')
                 else:
                     self.deleteStoredSms(msgIndex)
 
@@ -1409,6 +1426,22 @@ class GsmModem(SerialComms):
                 self.smsStatusReportCallback(report)
             except Exception:
                 self.log.error('error in smsStatusReportCallback', exc_info=True)
+
+    def _handleSignalStrengthChange(self, notificationLine):
+        """ Handler for signal strength change notification line """
+        self.log.debug('Signal strength changed')
+        rssiMatch = self.RSSI_REGEX.match(notificationLine)
+        if rssiMatch:
+            try:
+                if self.signalStrengthCallback:
+                    rssi = Rssi(int(rssiMatch.group(1)))
+                    self.signalStrengthCallback(rssi)
+                else:
+                    self.log.debug('No signal strength callback set')
+            except Exception:
+                self.log.error('error in signalStrengthCallback', exc_info=True)
+        else:
+            self.log.debug('Failed to parse RSSI notification line: %s', notificationLine)
 
     def readStoredSms(self, index, memory=None):
         """ Reads and returns the SMS message at the specified index
@@ -1526,7 +1559,9 @@ class GsmModem(SerialComms):
         else:
             # Single standard +CUSD response
             cusdMatches = [self.CUSD_REGEX.match(lines[0])]
-        message = None
+            self.log.info(f'lines: {lines} --- cusdMatches: {cusdMatches}')
+
+        message = ""
         sessionActive = True
         if len(cusdMatches) > 1:
             self.log.debug('Multiple +CUSD responses received; filtering...')
@@ -1542,8 +1577,13 @@ class GsmModem(SerialComms):
                     if sessionActive and cusdMatch.group(1) != '1':
                         sessionActive = False
         else:
-            sessionActive = cusdMatches[0].group(1) == '1'
-            message = cusdMatches[0].group(2)
+            cusdMatch = cusdMatches[0]
+            if cusdMatch:
+                sessionActive = cusdMatch.group(1) == '1'
+                message = cusdMatch.group(2) if cusdMatch.group(2) else None
+                if cusdMatch.group(1) == '2':
+                    # Set session as inactive if it's a network-terminated message without content
+                    sessionActive = False
         return Ussd(self, sessionActive, message)
 
     def _placeHolderCallback(self, *args):
