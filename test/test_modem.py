@@ -1513,6 +1513,25 @@ class TestSms(unittest.TestCase):
             self.assertEqual(sms.status, gsmmodem.modem.SentSms.ENROUTE, 'Sent SMS status should have been {0} ("ENROUTE"), but is: {1}'.format(gsmmodem.modem.SentSms.ENROUTE, sms.status))
         self.modem.close()
 
+    def test_sendSmsPduModeWithoutDeliveryReport(self):
+        """ Tests that requestDelivery=False also disables the status report request in PDU mode """
+        self.initModem(None)
+        self.modem.requestDelivery = False
+        self.modem.smsTextMode = False
+        self.modem._smsEncoding = 'GSM'
+        self.modem._smsRef = 0
+        written = []
+        def write(data, *args, **kwargs):
+            written.append(data)
+            if data == 'AT+CSCS=?':
+                return ['+CSCS: ("GSM","UCS2")', 'OK']
+            return ['+CMGS: 0', 'OK']
+        self.modem.write = write
+        self.modem.sendSms('+0123456789', 'Hello world!')
+        expected = gsmmodem.pdu.encodeSmsSubmitPdu('+0123456789', 'Hello world!', 0, requestStatusReport=False)[0]
+        self.assertEqual(str(expected), written[-1])
+        self.modem.close()
+
     def test_sendSmsResponseMixedWithUnsolictedMessages(self):
         """ Tests sending a SMS messages (PDU mode), but with unsolicted messages mixed into the modem responses
         - the only difference here is that the modem's responseSequence contains unsolicted messages
